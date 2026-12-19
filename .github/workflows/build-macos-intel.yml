@@ -1,0 +1,327 @@
+# Build Blinko for macOS 26 on Intel (x86_64) from upstream releases.
+#
+# This repository stores only the workflow. The upstream source is fetched at
+# run time by actions/checkout, so no source code is mirrored here.
+#
+# A build happens only when upstream publishes a new release. The newest
+# published release is resolved automatically; `1.8.9` becomes the destination
+# release tag `macos-x64-1.8.9`. That tag is also the record of what has been
+# built: if the release exists the build is skipped, and deleting the release
+# asks for that version to be rebuilt.
+#
+# GitHub cron is UTC, so 22:00 Asia/Shanghai (UTC+8) is 14:00 UTC.
+name: Build macOS 26 Intel (x64)
+
+run-name: macOS x64 · latest upstream release · run ${{ github.run_number }}
+
+on:
+  schedule:
+    # 22:00 Asia/Shanghai. Scheduled starts are best-effort and may be delayed.
+    - cron: '0 14 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-macos-intel
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: blinkospace/blinko
+  PREFIX: macos-x64
+
+jobs:
+  check:
+    name: Check upstream release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.gate.outputs.build }}
+      upstream_tag: ${{ steps.gate.outputs.upstream_tag }}
+      version: ${{ steps.gate.outputs.version }}
+      release_tag: ${{ steps.gate.outputs.release_tag }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Compare the newest upstream release with this repository
+        id: gate
+        run: |
+          set -euo pipefail
+
+          tag="$(gh release list --repo "$UPSTREAM" --exclude-drafts --limit 100 \
+            --json tagName,publishedAt \
+            --jq 'sort_by(.publishedAt) | reverse | .[0].tagName')"
+          test -n "$tag" && test "$tag" != "null" || {
+            echo "::error::no published release found upstream"
+            exit 1
+          }
+
+          gh release view "$tag" --repo "$UPSTREAM" >/dev/null
+          version="${tag#v}"
+          release_tag="$PREFIX-$version"
+
+          if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            build=false
+            note="\`$release_tag\` already exists"
+          else
+            build=true
+            note="\`$release_tag\` does not exist yet"
+          fi
+
+          {
+            echo "upstream_tag=$tag" >> "$GITHUB_OUTPUT"
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+            echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
+            echo "build=$build" >> "$GITHUB_OUTPUT"
+          }
+
+          {
+            echo "## Upstream release check"
+            echo
+            echo "| | |"
+            echo "| --- | --- |"
+            echo "| Upstream release | \`$UPSTREAM@$tag\` (newest published) |"
+            echo "| Blinko version | \`$version\` |"
+            echo "| This repository | \`$release_tag\` |"
+            echo "| Decision | **$([ "$build" = true ] && echo build || echo skip)** — $note |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$build" = true ]; then
+            echo "::notice::building $tag ($note)"
+          else
+            echo "::notice::skipping the build ($note)"
+          fi
+
+  build:
+    name: macOS 26 Intel (x64) DMG
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: macos-26-intel
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: x86_64-apple-darwin
+      BUNDLE_DIR: app/src-tauri/target/x86_64-apple-darwin/release/bundle
+    steps:
+      - name: Report the build host
+        run: |
+          set -euo pipefail
+          sw_vers
+          echo "architecture: $(uname -m)"
+          echo "developer dir: $(xcode-select -p)"
+          df -h /
+
+      - name: Reclaim disk space only when needed
+        run: |
+          set -euo pipefail
+          available_kb="$(df -k / | awk 'NR == 2 { print $4 }')"
+          echo "available before: $((available_kb / 1024 / 1024)) GiB"
+          if [ "$available_kb" -ge $((15 * 1024 * 1024)) ]; then
+            echo "enough free disk; skipping cleanup"
+            exit 0
+          fi
+          for path in \
+            /Users/runner/Library/Android \
+            /Users/runner/Library/Developer/CoreSimulator \
+            /Users/runner/Library/Caches/Homebrew \
+            /Users/runner/Library/Caches/pip \
+            /Users/runner/.gradle \
+            /usr/local/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc ; do
+            if [ -e "$path" ]; then
+              echo "removing $path"
+              sudo rm -rf "$path"
+            fi
+          done
+          df -h /
+
+      - name: Check out the upstream release tag
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.check.outputs.upstream_tag }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Confirm the checkout is that release
+        working-directory: source
+        run: |
+          set -euo pipefail
+          pkg="$(jq -r .version package.json)"
+          tauri="$(jq -r .version app/src-tauri/tauri.conf.json)"
+          test "$pkg" = "${{ needs.check.outputs.version }}" || {
+            echo "::error::package.json declares $pkg, expected ${{ needs.check.outputs.version }}"
+            exit 1
+          }
+          test "$tauri" = "${{ needs.check.outputs.version }}" || {
+            echo "::error::tauri.conf.json declares $tauri, expected ${{ needs.check.outputs.version }}"
+            exit 1
+          }
+          echo "building ${{ needs.check.outputs.upstream_tag }} (version $pkg)"
+
+      - name: Set up Bun from upstream package.json
+        uses: oven-sh/setup-bun@v2.2.0
+        with:
+          bun-version-file: source/package.json
+
+      - name: Set up Rust with the Intel target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+
+      - name: Cache Bun packages
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('source/bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: source/app/src-tauri
+          prefix-key: v1-blinko-macos-x64
+          cache-on-failure: true
+
+      - name: Install locked dependencies
+        working-directory: source
+        run: bun install --frozen-lockfile
+
+      - name: Build the Intel DMG
+        working-directory: source/app
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: |
+          bun run tauri build \
+            --target x86_64-apple-darwin \
+            --bundles dmg \
+            --ci \
+            --config '{"bundle":{"createUpdaterArtifacts":false}}'
+
+      - name: Verify the built app and DMG
+        id: verify
+        working-directory: source
+        run: |
+          set -euo pipefail
+          app="$BUNDLE_DIR/macos/Blinko.app"
+          binary="$app/Contents/MacOS/Blinko"
+          test -f "$binary"
+
+          architectures="$(lipo -archs "$binary")"
+          case "$architectures" in
+            *x86_64*) ;;
+            *) echo "::error::expected an x86_64 build, got $architectures"; exit 1 ;;
+          esac
+          file "$binary"
+
+          built_version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")"
+          test "$built_version" = "${{ needs.check.outputs.version }}" || {
+            echo "::error::app version is $built_version, expected ${{ needs.check.outputs.version }}"
+            exit 1
+          }
+          echo "LSMinimumSystemVersion: $(/usr/libexec/PlistBuddy -c 'Print LSMinimumSystemVersion' "$app/Contents/Info.plist")"
+          codesign -dv --verbose=2 "$app" 2>&1 || true
+          if codesign --verify --deep --strict "$app" 2>/dev/null; then
+            echo "signature: valid (ad-hoc or developer id)"
+          else
+            echo "::warning::app has no valid code signature; continuing with an unsigned build"
+          fi
+
+          dmg="$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name '*.dmg' -print -quit)"
+          test -n "$dmg"
+          name="$(basename "$dmg")"
+          case "$name" in
+            *"${{ needs.check.outputs.version }}"*x64*) ;;
+            *) echo "::error::$name does not carry version ${{ needs.check.outputs.version }} and x64"; exit 1 ;;
+          esac
+
+          mount_point="$(mktemp -d /tmp/blinko-dmg.XXXXXX)"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount_point" "$dmg" >/dev/null
+          trap 'hdiutil detach "$mount_point" >/dev/null 2>&1 || true; rmdir "$mount_point" 2>/dev/null || true' EXIT
+          mounted_binary="$mount_point/Blinko.app/Contents/MacOS/Blinko"
+          test -f "$mounted_binary"
+          mounted_architectures="$(lipo -archs "$mounted_binary")"
+          case "$mounted_architectures" in
+            *x86_64*) ;;
+            *) echo "::error::mounted app is $mounted_architectures, expected x86_64"; exit 1 ;;
+          esac
+          hdiutil detach "$mount_point" >/dev/null
+          rmdir "$mount_point"
+          trap - EXIT
+
+          sha256="$(shasum -a 256 "$dmg" | awk '{print $1}')"
+          {
+            echo "dmg=$dmg"
+            echo "name=$name"
+            echo "architectures=$architectures"
+            echo "sha256=$sha256"
+          } >> "$GITHUB_OUTPUT"
+          echo "built $name ($architectures, sha256 $sha256)"
+
+      - name: Upload the DMG artifact
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ steps.verify.outputs.name }}
+          path: source/${{ steps.verify.outputs.dmg }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.release_tag }}
+          UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
+          VERSION: ${{ needs.check.outputs.version }}
+          DMG_NAME: ${{ steps.verify.outputs.name }}
+          SHA256: ${{ steps.verify.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          dmg="source/${{ steps.verify.outputs.dmg }}"
+          printf '%s  %s\n' "$SHA256" "$DMG_NAME" > "/tmp/$DMG_NAME.sha256"
+          cat "/tmp/$DMG_NAME.sha256"
+
+          {
+            printf '%s\n\n' 'Blinko 桌面版，面向 macOS 26 / Intel (x64) 构建。'
+            printf '%s\n\n' '| | |' '| --- | --- |'
+            printf '| 上游 Release | `%s@%s` |\n' "$UPSTREAM" "$UPSTREAM_TAG"
+            printf '| 版本 | `%s` |\n' "$VERSION"
+            printf '| 产物 | `%s` |\n' "$DMG_NAME"
+            printf '| 架构 | `%s` |\n' '${{ steps.verify.outputs.architectures }}'
+            printf '| SHA-256 | `%s` |\n' "$SHA256"
+            printf '%s\n\n' '| 签名 | 未使用 Apple Developer ID 公证 |'
+            printf '%s\n\n' '首次打开如被 Gatekeeper 拦截，可执行：'
+            printf '```sh\n%s\n```\n\n' 'xattr -dr com.apple.quarantine "/Applications/Blinko.app"'
+            printf '%s\n' '本 Release tag 对应上游版本；删除此 Release 即可让下次定时任务重新构建该版本。'
+          } > /tmp/release-notes.md
+          cat /tmp/release-notes.md
+
+          gh release create "$TAG" "$dmg" "/tmp/$DMG_NAME.sha256" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Blinko · macOS x64 · $VERSION" \
+            --notes-file /tmp/release-notes.md
+
+      - name: Summarize the run
+        if: always()
+        run: |
+          available_kb="$(df -k / | awk 'NR == 2 { print $4 }')"
+          {
+            echo "## macOS 26 Intel (x64) build"
+            echo
+            echo "| | |"
+            echo "| --- | --- |"
+            echo "| Trigger | \`${{ github.event_name }}\` |"
+            echo "| Runner | \`macos-26-intel\` |"
+            echo "| Upstream release | \`$UPSTREAM@${{ needs.check.outputs.upstream_tag }}\` |"
+            echo "| Version | \`${{ needs.check.outputs.version }}\` |"
+            echo "| Artifact | \`${{ steps.verify.outputs.name }}\` |"
+            echo "| Architectures | \`${{ steps.verify.outputs.architectures }}\` |"
+            echo "| SHA-256 | \`${{ steps.verify.outputs.sha256 }}\` |"
+            echo "| Free disk at the end | $((available_kb / 1024 / 1024)) GiB |"
+          } >> "$GITHUB_STEP_SUMMARY"
