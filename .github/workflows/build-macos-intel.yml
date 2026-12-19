@@ -209,8 +209,10 @@ jobs:
         working-directory: source
         run: |
           set -euo pipefail
-          app="$BUNDLE_DIR/macos/Blinko.app"
-          binary="$app/Contents/MacOS/Blinko"
+          # Tauri removes bundle/macos/Blinko.app after it finishes the DMG, so
+          # verify the compiled binary first and then inspect the app inside the
+          # mounted DMG.
+          binary="$BUNDLE_DIR/../Blinko"
           test -f "$binary"
 
           architectures="$(lipo -archs "$binary")"
@@ -219,6 +221,26 @@ jobs:
             *) echo "::error::expected an x86_64 build, got $architectures"; exit 1 ;;
           esac
           file "$binary"
+
+          dmg="$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name '*.dmg' -print -quit)"
+          test -n "$dmg"
+          name="$(basename "$dmg")"
+          case "$name" in
+            *"${{ needs.check.outputs.version }}"*x64*) ;;
+            *) echo "::error::$name does not carry version ${{ needs.check.outputs.version }} and x64"; exit 1 ;;
+          esac
+
+          mount_point="$(mktemp -d /tmp/blinko-dmg.XXXXXX)"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount_point" "$dmg" >/dev/null
+          trap 'hdiutil detach "$mount_point" >/dev/null 2>&1 || true; rmdir "$mount_point" 2>/dev/null || true' EXIT
+          app="$mount_point/Blinko.app"
+          mounted_binary="$mount_point/Blinko.app/Contents/MacOS/Blinko"
+          test -f "$mounted_binary"
+          mounted_architectures="$(lipo -archs "$mounted_binary")"
+          case "$mounted_architectures" in
+            *x86_64*) ;;
+            *) echo "::error::mounted app is $mounted_architectures, expected x86_64"; exit 1 ;;
+          esac
 
           built_version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")"
           test "$built_version" = "${{ needs.check.outputs.version }}" || {
@@ -233,24 +255,6 @@ jobs:
             echo "::warning::app has no valid code signature; continuing with an unsigned build"
           fi
 
-          dmg="$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name '*.dmg' -print -quit)"
-          test -n "$dmg"
-          name="$(basename "$dmg")"
-          case "$name" in
-            *"${{ needs.check.outputs.version }}"*x64*) ;;
-            *) echo "::error::$name does not carry version ${{ needs.check.outputs.version }} and x64"; exit 1 ;;
-          esac
-
-          mount_point="$(mktemp -d /tmp/blinko-dmg.XXXXXX)"
-          hdiutil attach -nobrowse -readonly -mountpoint "$mount_point" "$dmg" >/dev/null
-          trap 'hdiutil detach "$mount_point" >/dev/null 2>&1 || true; rmdir "$mount_point" 2>/dev/null || true' EXIT
-          mounted_binary="$mount_point/Blinko.app/Contents/MacOS/Blinko"
-          test -f "$mounted_binary"
-          mounted_architectures="$(lipo -archs "$mounted_binary")"
-          case "$mounted_architectures" in
-            *x86_64*) ;;
-            *) echo "::error::mounted app is $mounted_architectures, expected x86_64"; exit 1 ;;
-          esac
           hdiutil detach "$mount_point" >/dev/null
           rmdir "$mount_point"
           trap - EXIT
